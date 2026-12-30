@@ -924,6 +924,7 @@
   <!-- Supabase auth + data layer -->
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
   <script src="supabase-client.js"></script>
+<script src="patient-guard.js"></script>
 
 </head>
 <body>
@@ -956,7 +957,8 @@
     <!-- Patient Name -->
     <div class="card">
       <div class="card-label">Who is this visit for?</div>
-      <input type="text" class="input-field" id="patientName" placeholder="e.g. Emma, or 'myself'" maxlength="60">
+      <select class="input-field" id="visitPatient" onchange="changeVisitPatient(this.value)"></select>
+      <input type="hidden" id="patientName">
     </div>
 
     <!-- Specialist -->
@@ -1137,10 +1139,8 @@
     const profile = (await DB.getProfile());
     if (profile.diagnoses) _profileDiagnoses = profile.diagnoses;
     if (profile.meds) _profileMeds = profile.meds;
-    if (profile.name) {
-      const nameField = document.getElementById('patientName');
-      if (nameField && !nameField.value) nameField.value = profile.name;
-    }
+    await fillPatientSelect(document.getElementById('visitPatient'), profile.id);
+    document.getElementById('patientName').value = profile.name || '';
     const entries = (await DB.getSymptomEntries());
     const symRows = await DB.getSymptomConfig().catch(()=>[]);
     const trackedSymptoms = symRows.map(r=>({id:r.symptom_id,label:r.label,icon:r.icon}));
@@ -1168,6 +1168,13 @@
       }
     }
   })();
+
+  // Changing the person reloads the page, so no one else's details stay behind.
+  async function changeVisitPatient(id) {
+    if (!id) { document.getElementById('patientName').value = ''; return; }
+    await DB.switchPatient(id);
+    location.reload();
+  }
 
   // Progress
   function updateProgress(step) {
@@ -1202,7 +1209,8 @@
   }
 
   async function generateScript() {
-    const patientName = document.getElementById('patientName').value.trim() || 'this person';
+    const patientName = document.getElementById('patientName').value.trim();
+    if (!patientName) { showToastApp('Please choose who this visit is for'); return; }
     const symptoms = document.getElementById('symptoms').value.trim();
     const goals = document.getElementById('goals').value.trim();
     const specialist = selectedSpecialist === 'Other'
@@ -1824,7 +1832,6 @@ Please create a focused visit script for this appointment.`;
     document.getElementById('formSection').classList.remove('hidden');
     document.getElementById('symptoms').value = '';
     document.getElementById('goals').value = '';
-    document.getElementById('patientName').value = '';
     document.querySelectorAll('.specialist-btn').forEach(b => b.classList.remove('selected'));
     document.querySelectorAll('.chip').forEach(c => c.classList.remove('selected'));
     selectedSpecialist = '';
@@ -1848,10 +1855,10 @@ Please create a focused visit script for this appointment.`;
       voice: 'Welcome to MedAdvocate. This tool helps you walk into any specialist appointment prepared and confident. Let me give you a quick tour.'
     },
     {
-      target: '#patientName',
+      target: '#visitPatient',
       title: 'Who is this visit for?',
-      body: 'Enter the patient\'s name — or just "myself". This personalises your visit script.',
-      voice: 'First, enter the patient\'s name — or just "myself". This personalises your visit script.'
+      body: 'Choose who this visit is for. Their diagnoses and medications are used for the script.',
+      voice: 'First, choose who this visit is for. Their diagnoses and medications are used for the script.'
     },
     {
       target: '#specialistGrid',

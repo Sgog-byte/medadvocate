@@ -344,6 +344,7 @@
   <!-- Supabase auth + data layer -->
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
   <script src="supabase-client.js"></script>
+<script src="patient-guard.js"></script>
 
 </head>
 <body>
@@ -600,7 +601,7 @@
       <div class="vl-parse-body">
         <div class="vl-parse-row">
           <div class="vl-parse-key">Patient</div>
-          <input class="vl-parse-val editable" id="vl_f_patient" type="text" placeholder="Who is this about?">
+          <div><select class="vl-parse-val" id="vl_f_patient" onchange="vlLoadRecentLogs()"></select><div id="vl_patientNote" style="font-size:12px;color:#b45309;margin-top:4px"></div></div>
         </div>
         <div class="vl-parse-row">
           <div class="vl-parse-key">Symptom</div>
@@ -863,13 +864,13 @@ function save() {
 }
 
 function todayStr() {
-  return new Date().toISOString().split('T')[0];
+  return localDate();
 }
 
 function dateLabel(str) {
   const d = new Date(str + 'T12:00:00');
   const today = todayStr();
-  const yesterday = new Date(Date.now() - 86400000).toISOString().split('T')[0];
+  const yesterday = localDate(new Date(Date.now() - 86400000));
   if (str === today) return 'Today';
   if (str === yesterday) return 'Yesterday';
   return d.toLocaleDateString('en-US', { weekday:'short', month:'short', day:'numeric' });
@@ -1612,13 +1613,14 @@ function showToast(msg) {
     // Load symptom config from Supabase
     try {
       const dbConfig = await DB.getSymptomConfig();
-      if (dbConfig.length) {
+      const onlyVoice = dbConfig.every(r => String(r.symptom_id).startsWith('voice_'));
+      if (!onlyVoice) {
         state.trackedSymptoms = dbConfig.map(function(row) {
           return { id: row.symptom_id, label: row.label, icon: row.icon || '⚡', custom: !!row.is_custom };
         });
       } else {
         // New patient — seed defaults and save them to Supabase
-        state.trackedSymptoms = DEFAULT_SYMPTOMS.slice();
+        state.trackedSymptoms = DEFAULT_SYMPTOMS.concat(dbConfig.map(r => ({ id: r.symptom_id, label: r.label, icon: r.icon || '🎤', custom: true })));
         DB.saveSymptomConfig(state.trackedSymptoms).catch(e => console.warn('[SymptomConfig] seed failed:', e.message));
       }
     } catch(e) {
@@ -1653,7 +1655,7 @@ function showToast(msg) {
 // ══ VOICE LOG ══
 const VL_SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 let vl_recog = null, vl_isListening = false, vl_fullTx = '', vl_interimTx = '';
-let vl_parsedData = null, vl_selectedSev = 0, vl_patientName = '', vl_initialized = false;
+let vl_parsedData = null, vl_selectedSev = 0, vl_patientName = '', vl_initialized = false, vl_patients = [];
 
 function vlEsc(s) { return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 
@@ -1664,6 +1666,7 @@ async function vlInit() {
   try {
     const profile = await DB.getProfile();
     vl_patientName = profile.name || '';
+    vl_patients = await fillPatientSelect(document.getElementById('vl_f_patient'), '');
   } catch(e) {}
 
   const sevRow = document.getElementById('vl_sevRow');
@@ -1800,7 +1803,7 @@ function vlUpdateTxDisplay(final, interim) {
 }
 
 async function vlParseWithAI(text) {
-  const profileCtx = vl_patientName ? `The patient's name is ${vl_patientName}.` : '';
+  const profileCtx = 'Only use a patient name the speaker actually said.';
   try {
     const r = await fetch('/.netlify/functions/claude-proxy', {
       method: 'POST',
@@ -1838,11 +1841,16 @@ Be concise. Extract only what was said.`,
 }
 
 function vlShowParsed(data) {
-  document.getElementById('vl_f_patient').value = data.patient || vl_patientName || '';
+  const who = matchSpokenPatient(vl_patients, vl_fullTx, data.patient);
+  document.getElementById('vl_f_patient').value = who;
+  document.getElementById('vl_patientNote').textContent = who ? '' : 'Please choose who this is about.';
+  vlSelectSev(0);
+  document.getElementById('vl_f_overall').value = '';
+  vlLoadRecentLogs();
   document.getElementById('vl_f_symptom').value = data.symptom || '';
   document.getElementById('vl_f_notes').value = data.notes || '';
   if (data.overall) document.getElementById('vl_f_overall').value = data.overall;
-  if (data.severity) vlSelectSev(data.severity);
+  if (Number.isInteger(data.severity) && data.severity >= 1 && data.severity <= 10) vlSelectSev(data.severity);
 
   const now = new Date();
   document.getElementById('vl_f_datetime').textContent = now.toLocaleDateString('en-US', {
@@ -1864,7 +1872,10 @@ function vlSelectSev(n) {
 
 async function vlSaveLog() {
   const symptom = document.getElementById('vl_f_symptom').value.trim();
+  const picker = document.getElementById('vl_f_patient');
+  if (!picker.value) { showToast('Please choose who this is about'); return; }
   if (!symptom) { showToast('Please enter a symptom'); return; }
+  if (!vl_selectedSev) { showToast('Please tap how bad it is, 1 to 10'); return; }
 
   const btn = document.getElementById('vl_saveBtn');
   const spinner = document.getElementById('vl_saveSpinner');
@@ -1873,47 +1884,35 @@ async function vlSaveLog() {
   document.getElementById('vl_saveBtnText').textContent = 'Saving...';
 
   try {
-    const today = new Date().toISOString().split('T')[0];
-    const overall = document.getElementById('vl_f_overall').value || null;
-    const notes = document.getElementById('vl_f_notes').value.trim();
-    const patient = document.getElementById('vl_f_patient').value.trim();
+    const patientId = picker.value;
+    const who = picker.options[picker.selectedIndex].text;
+    const { entry, row } = await saveVoiceSymptom(patientId, {
+      symptom, severity: vl_selectedSev, who,
+      overall: document.getElementById('vl_f_overall').value || null,
+      notes: document.getElementById('vl_f_notes').value.trim()
+    });
 
-    const existing = await DB.getSymptomEntries(1000);
-    const todayEntry = existing.find(e => e.date === today) || {
-      date: today, symptoms: {}, overall: null, interference: {}, notes: ''
-    };
-
-    const symKey = 'voice_' + symptom.toLowerCase().replace(/[^a-z0-9]/g, '_').slice(0, 30) + '_' + Date.now();
-    todayEntry.symptoms[symKey] = vl_selectedSev || 5;
-    if (overall) todayEntry.overall = overall;
-
-    const timeStr = new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
-    const noteAppend = `[${timeStr}] ${patient ? patient + ': ' : ''}${symptom}${vl_selectedSev ? ' (' + vl_selectedSev + '/10)' : ''}${notes ? ' — ' + notes : ''}`;
-    todayEntry.notes = [todayEntry.notes, noteAppend].filter(Boolean).join('\n');
-
-    const existingConfig = await DB.getSymptomConfig();
-    const alreadyTracked = existingConfig.some(s => s.symptom_id === symKey);
-    if (!alreadyTracked) {
-      await DB.setSymptomConfig([
-        ...existingConfig.map(s => ({ id: s.symptom_id, label: s.label, icon: s.icon, custom: s.is_custom })),
-        { id: symKey, label: symptom, icon: '🎤', custom: true }
-      ]);
+    // Keep this page's copy in step so the Log tab cannot overwrite the new entry.
+    if (patientId === await DB.patientId()) {
+      if (!state.trackedSymptoms.some(s => s.id === row.symptom_id))
+        state.trackedSymptoms.push({ id: row.symptom_id, label: row.label, icon: row.icon, custom: true });
+      const local = { date: entry.entry_date, symptoms: entry.symptoms, overall: entry.overall, interference: entry.interference, notes: entry.notes, savedAt: entry.saved_at };
+      const i = entries.findIndex(e => e.date === local.date);
+      if (i >= 0) entries[i] = local; else entries.push(local);
     }
 
-    await DB.upsertSymptomEntry(todayEntry);
-
-    document.getElementById('vl_successMsg').textContent = `"${symptom}" logged!`;
+    document.getElementById('vl_successMsg').textContent = `"${symptom}" logged for ${who}`;
     document.getElementById('vl_successFlash').style.display = 'flex';
     document.getElementById('vl_parseCard').style.display = 'none';
     document.getElementById('vl_actionBtns').style.display = 'none';
     document.getElementById('vl_txText').className = 'vl-tx-text empty';
     document.getElementById('vl_txText').textContent = 'Your words will appear here as you speak...';
-
-    showToast('Saved to Symptom & Medical Event Tracker ✓');
+    showToast('Saved for ' + who);
     await vlLoadRecentLogs();
 
   } catch(e) {
     showToast('Save failed — ' + (e.message || 'please try again'));
+    console.error(e);
   } finally {
     btn.disabled = false;
     spinner.style.display = 'none';
@@ -1924,8 +1923,11 @@ async function vlSaveLog() {
 async function vlLoadRecentLogs() {
   const el = document.getElementById('vl_recentList');
   try {
-    const today = new Date().toISOString().split('T')[0];
-    const allEntries = await DB.getSymptomEntries(100);
+    const today = localDate();
+    const chosen = document.getElementById('vl_f_patient').value || await DB.patientId();
+    const res = await _supa.from('symptom_entries').select('*').eq('patient_id', chosen).eq('entry_date', today);
+    if (res.error) throw res.error;
+    const allEntries = (res.data || []).map(r => ({ date: r.entry_date, notes: r.notes }));
     const todayEntry = allEntries.find(e => e.date === today);
 
     if (!todayEntry || !todayEntry.notes) {

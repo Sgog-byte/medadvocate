@@ -1,4 +1,4 @@
-const CACHE = 'medadvocate-v6';
+const CACHE = 'medadvocate-v7';
 
 const PRECACHE = [
   '/', '/index.html', '/manifest.json', '/supabase-client.js',

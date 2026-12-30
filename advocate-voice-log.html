@@ -7,6 +7,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,300;0,9..144,400;1,9..144,300;1,9..144,400&family=DM+Sans:opsz,wght@9..40,300;9..40,400;9..40,500&display=swap" rel="stylesheet">
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
 <script src="supabase-client.js"></script>
+<script src="patient-guard.js"></script>
 <style>
 :root{
   --sage:#2d6a4f;--sage-deep:#1b4332;--sage-light:#95d5b2;--sage-pale:#e8f5ee;
@@ -171,7 +172,7 @@ select.parse-val:focus{border-color:var(--sage)}
     <div class="parse-body">
       <div class="parse-row">
         <div class="parse-key">Patient</div>
-        <input class="parse-val editable" id="f_patient" type="text" placeholder="Who is this about?">
+        <div><select class="parse-val" id="f_patient" onchange="loadRecentLogs()"></select><div id="patientNote" style="font-size:12px;color:#b45309;margin-top:4px"></div></div>
       </div>
       <div class="parse-row">
         <div class="parse-key">Symptom</div>
@@ -238,7 +239,7 @@ select.parse-val:focus{border-color:var(--sage)}
 // ── State ──────────────────────────────────────────────────────
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 let recog = null, isListening = false, fullTx = '', interimTx = '';
-let parsedData = null, selectedSev = 0;
+let parsedData = null, selectedSev = 0, patients = [];
 let patientName = '';
 
 // ── Init ───────────────────────────────────────────────────────
@@ -248,6 +249,7 @@ async function init() {
   try {
     const profile = await DB.getProfile();
     patientName = profile.name || '';
+    patients = await fillPatientSelect(document.getElementById('f_patient'), '');
   } catch(e) {}
 
   // Build severity buttons
@@ -389,7 +391,7 @@ function updateTxDisplay(final, interim) {
 
 // ── AI Parse ───────────────────────────────────────────────────
 async function parseWithAI(text) {
-  const profileContext = patientName ? `The patient's name is ${patientName}.` : '';
+  const profileContext = 'Only use a patient name the speaker actually said.';
 
   try {
     const r = await fetch('/.netlify/functions/claude-proxy', {
@@ -432,11 +434,16 @@ Be concise. Extract only what was said.`,
 }
 
 function showParsed(data) {
-  document.getElementById('f_patient').value = data.patient || patientName || '';
+  const who = matchSpokenPatient(patients, fullTx, data.patient);
+  document.getElementById('f_patient').value = who;
+  document.getElementById('patientNote').textContent = who ? '' : 'Please choose who this is about.';
+  selectSev(0);
+  document.getElementById('f_overall').value = '';
+  loadRecentLogs();
   document.getElementById('f_symptom').value = data.symptom || '';
   document.getElementById('f_notes').value = data.notes || '';
   if (data.overall) document.getElementById('f_overall').value = data.overall;
-  if (data.severity) selectSev(data.severity);
+  if (Number.isInteger(data.severity) && data.severity >= 1 && data.severity <= 10) selectSev(data.severity);
 
   // Set date/time
   const now = new Date();
@@ -460,7 +467,10 @@ function selectSev(n) {
 // ── Save to Symptom & Medical Event Tracker ────────────────────────────────────
 async function saveLog() {
   const symptom = document.getElementById('f_symptom').value.trim();
+  const picker = document.getElementById('f_patient');
+  if (!picker.value) { toast('Please choose who this is about'); return; }
   if (!symptom) { toast('Please enter a symptom'); return; }
+  if (!selectedSev) { toast('Please tap how bad it is, 1 to 10'); return; }
 
   const btn = document.getElementById('saveBtn');
   const spinner = document.getElementById('saveSpinner');
@@ -469,51 +479,21 @@ async function saveLog() {
   document.getElementById('saveBtnText').textContent = 'Saving...';
 
   try {
-    const today = new Date().toISOString().split('T')[0];
-    const overall = document.getElementById('f_overall').value || null;
-    const notes = document.getElementById('f_notes').value.trim();
-    const patient = document.getElementById('f_patient').value.trim();
+    const patientId = picker.value;
+    const who = picker.options[picker.selectedIndex].text;
+    const { entry, row } = await saveVoiceSymptom(patientId, {
+      symptom, severity: selectedSev, who,
+      overall: document.getElementById('f_overall').value || null,
+      notes: document.getElementById('f_notes').value.trim()
+    });
 
-    // Get existing entry for today if any
-    const existing = await DB.getSymptomEntries(1000);
-    const todayEntry = existing.find(e => e.date === today) || {
-      date: today, symptoms: {}, overall: null, interference: {}, notes: ''
-    };
-
-    // Add this symptom to today's entry
-    // Use symptom text as the key (slugified)
-    const symKey = 'voice_' + symptom.toLowerCase().replace(/[^a-z0-9]/g, '_').slice(0, 30) + '_' + Date.now();
-    todayEntry.symptoms[symKey] = selectedSev || 5;
-    if (overall) todayEntry.overall = overall;
-
-    // Append to notes with timestamp
-    const timeStr = new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
-    const noteAppend = `[${timeStr}] ${patient ? patient + ': ' : ''}${symptom}${selectedSev ? ' (' + selectedSev + '/10)' : ''}${notes ? ' — ' + notes : ''}`;
-    todayEntry.notes = [todayEntry.notes, noteAppend].filter(Boolean).join('\n');
-
-    // Also ensure symptom config has this symptom registered
-    const existingConfig = await DB.getSymptomConfig();
-    const alreadyTracked = existingConfig.some(s => s.symptom_id === symKey);
-    if (!alreadyTracked) {
-      await DB.setSymptomConfig([
-        ...existingConfig.map(s => ({ id: s.symptom_id, label: s.label, icon: s.icon, custom: s.is_custom })),
-        { id: symKey, label: symptom, icon: '🎤', custom: true }
-      ]);
-    }
-
-    // Save the entry
-    await DB.upsertSymptomEntry(todayEntry);
-
-    // Show success
-    const successFlash = document.getElementById('successFlash');
-    document.getElementById('successMsg').textContent = `"${symptom}" logged for ${patient || 'today'}!`;
-    successFlash.style.display = 'flex';
+    document.getElementById('successMsg').textContent = `"${symptom}" logged for ${who}`;
+    document.getElementById('successFlash').style.display = 'flex';
     document.getElementById('parseCard').style.display = 'none';
     document.getElementById('actionBtns').style.display = 'none';
     document.getElementById('txText').className = 'tx-text empty';
     document.getElementById('txText').textContent = 'Your words will appear here as you speak...';
-
-    toast('Saved to Symptom & Medical Event Tracker ✓');
+    toast('Saved for ' + who);
     await loadRecentLogs();
 
   } catch(e) {
@@ -530,8 +510,11 @@ async function saveLog() {
 async function loadRecentLogs() {
   const el = document.getElementById('recentList');
   try {
-    const today = new Date().toISOString().split('T')[0];
-    const entries = await DB.getSymptomEntries(100);
+    const today = localDate();
+    const chosen = document.getElementById('f_patient').value || await DB.patientId();
+    const res = await _supa.from('symptom_entries').select('*').eq('patient_id', chosen).eq('entry_date', today);
+    if (res.error) throw res.error;
+    const entries = (res.data || []).map(r => ({ date: r.entry_date, notes: r.notes }));
     const todayEntry = entries.find(e => e.date === today);
 
     if (!todayEntry || !todayEntry.notes) {
