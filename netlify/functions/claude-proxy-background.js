@@ -7,7 +7,7 @@ const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || 'https://medadvocate.org';
 // so a caller cannot select an expensive model or request unbounded tokens.
 const ALLOWED_MODELS = new Set(['claude-sonnet-4-6', 'claude-haiku-4-5-20251001']);
 const DEFAULT_MODEL  = 'claude-sonnet-4-6';
-const MAX_TOKENS_CAP = 5000;
+const MAX_TOKENS_CAP = 16000;
 
 function corsHeaders() {
   return {

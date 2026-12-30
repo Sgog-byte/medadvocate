@@ -592,8 +592,9 @@ Rules:
 - Never falsely reassure. Never over-alarm.
 - State confidence level per finding.
 - Flag medication interactions with findings.
-- CRITICAL: Always output a complete, valid JSON object. If space is limited, limit findings to the 6 most clinically significant — but ALWAYS close all brackets and braces.
-- CRITICAL: You must always return complete valid JSON. If you are running low on space, reduce the detail in plain_language and patient_context fields but always close all JSON brackets properly. Never truncate mid-response.
+- Include every finding. For normal findings keep plain_language to one short sentence and leave patient_context empty.
+- Keep abnormal, borderline and notable explanations to two sentences each.
+- CRITICAL: Always return one complete, valid JSON object with all brackets closed.
 
 Return valid JSON only, no markdown, no text before or after the JSON:
 {
@@ -714,6 +715,7 @@ Return valid JSON only, no markdown, no text before or after the JSON:
       const p = rawExtract.match(/\{[\s\S]*/)?.[0];
       if (p) try { extraction = JSON.parse(repairJson(p)); } catch(e2) {}
     }
+    if (extraction && d1.stop_reason === 'max_tokens') extraction.incomplete = true;
     if (!extraction)
       throw aErr('We couldn’t quite make sense of this document. Try pasting just the Impressions or Findings section, then run it again.', 'retry_extract');
     currentExtraction   = extraction;  // kept so a Call 2 failure never forces a re-extract
@@ -810,7 +812,7 @@ async function runInterpretation(extraction, systemPrompt, name) {
     headers: await aiHeaders(),
     body: JSON.stringify({
       job_id: jobId,
-      max_tokens: 5000,
+      max_tokens: 16000,
       systemPrompt,
       messages: [{
         role: 'user',
@@ -827,7 +829,7 @@ async function runInterpretation(extraction, systemPrompt, name) {
     throw aErr('We’ve read your document — we just couldn’t start interpreting it yet. Tap Retry and we’ll pick up from here, no need to upload again.', 'retry_interpret');
   }
 
-  out.innerHTML = interpretingLoader(selectedPatient.name, 'This usually takes about 20 seconds — analyzing against diagnoses and medications');
+  out.innerHTML = interpretingLoader(selectedPatient.name, 'A full lab report can take a few minutes — please keep this page open');
 
   let result;
   try {
@@ -847,7 +849,7 @@ async function runInterpretation(extraction, systemPrompt, name) {
 // job keeps running and the pointer survives for resume.
 async function pollJob(jobId) {
   const POLL_MS = 2000;
-  const TIMEOUT_MS = 180000;
+  const TIMEOUT_MS = 420000;
   const start = Date.now();
   while (true) {
     let data;
@@ -876,8 +878,10 @@ async function finishInterpretation(jobId, jobResult) {
   console.log('[DocInterpreter] Call 2 stop_reason:', jobResult?.stop_reason, '| raw length:', rawText.length);
 
   let res;
-  try { res = JSON.parse(rawText); }
+  let incomplete = jobResult?.stop_reason === 'max_tokens' || !!currentExtraction?.incomplete;
+  try { res = JSON.parse(rawText.slice(rawText.indexOf('{'), rawText.lastIndexOf('}') + 1)); }
   catch(parseErr) {
+    incomplete = true;
     const partial = rawText.match(/\{[\s\S]*/)?.[0];
     if (partial) {
       try { res = JSON.parse(repairJson(partial)); console.log('[DocInterpreter] JSON repaired successfully'); }
@@ -889,6 +893,10 @@ async function finishInterpretation(jobId, jobResult) {
 
   document.getElementById('analyze_out').innerHTML = '';
   renderResults(res);
+  // Never let a partial medical summary look complete
+  if (incomplete) {
+    document.getElementById('analyze_out').innerHTML = '<div role="alert" style="border:2px solid #b42318;background:#fff5f5;color:#7a1a12;border-radius:12px;padding:14px 16px;margin:14px 0;font-size:14px;line-height:1.6"><strong>These results are incomplete.</strong> The report was too long to read in full, so some findings may be missing. Check the original report.</div>';
+  }
 }
 
 // Retry ONLY Call 2 using the cached extraction — never re-runs (re-charges) Call 1.
@@ -1333,22 +1341,20 @@ async function confirmAndSave() {
 
 // ── UTILS ──────────────────────────────────────────────────────
 function repairJson(s) {
-  // Walk the string tracking open braces/brackets to close a truncated JSON object
-  let braces = 0, brackets = 0, inString = false, escape = false;
+  // Close a truncated JSON object: remember the last complete value, then
+  // close whatever is still open there, innermost first.
+  const stack = [];
+  let inString = false, escaped = false, cut = 0, closers = '';
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
-    if (escape) { escape = false; continue; }
-    if (c === '\\' && inString) { escape = true; continue; }
-    if (c === '"') { inString = !inString; continue; }
-    if (inString) continue;
-    if (c === '{') braces++;
-    else if (c === '}') braces = Math.max(0, braces - 1);
-    else if (c === '[') brackets++;
-    else if (c === ']') brackets = Math.max(0, brackets - 1);
+    if (escaped) { escaped = false; continue; }
+    if (inString) { if (c === '\\') escaped = true; else if (c === '"') inString = false; continue; }
+    if (c === '"') inString = true;
+    else if (c === '{') stack.push('}');
+    else if (c === '[') stack.push(']');
+    else if (c === '}' || c === ']') { stack.pop(); cut = i + 1; closers = stack.slice().reverse().join(''); }
   }
-  // Strip trailing comma and unclosed string if any, then close open structures
-  s = s.trimEnd().replace(/,\s*$/, '').replace(/"[^"]*$/, '"...');
-  return s + ']'.repeat(brackets) + '}'.repeat(braces);
+  return s.slice(0, cut) + closers;
 }
 
 function esc(s) {
